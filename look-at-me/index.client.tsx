@@ -142,25 +142,40 @@ function sortedIgnoredIds(): string[] {
   return [...ignored].sort();
 }
 
-// Persisted mirror of the ignore list: shown and editable in the plugin's
-// Settings screen (one-by-one ✕ plus remove-all), and surviving app restarts.
-// Definition lives in shared/; the daemon side is wired up in index.server.ts
-// via server.registerSettings. Memory stays the live filter used by
-// noteAgent; the settings screen unions the two on open, so ignores made
-// while Settings is closed are kept, not clobbered.
+// Persisted mirror of the ignore list: shown in the plugin's Settings screen
+// (one-by-one ✕ plus remove-all), surviving app restarts. The live set in
+// memory is authoritative: every change writes the whole set through the
+// settings RPC, whether or not the Settings screen is open. Writes are armed
+// only after the startup read succeeds, so a failed read never overwrites the
+// stored list.
+let persistClient: PluginClientContext | null = null;
+let storeArmed = false;
+let storeRevision = "";
+let storeQueue: Promise<void> = Promise.resolve();
 
-// Latest saver from the mounted settings screen, if any. Saves can fail on a
-// stale revision (returns false, never throws); the next Settings open
-// re-unions and converges, so a failed save is never a lost ignore.
-let saveIgnoredSettings: (() => void) | null = null;
-let syncedSettingsRevision: string | null = null;
+async function writeIgnoredStore(retried: boolean): Promise<void> {
+  const owner = persistClient;
+  if (!owner || !storeArmed) return;
+  const result = await owner.rpc(ignoredSettingsRpc.write, {
+    revision: storeRevision,
+    values: { ignoredIds: [...ignored] },
+  });
+  if (result.status === "saved") {
+    storeRevision = result.revision;
+    return;
+  }
+  if (result.status === "conflict" && !retried) {
+    const state = await owner.rpc(ignoredSettingsRpc.read, {});
+    if (state.status !== "ready") return;
+    storeRevision = state.revision;
+    return writeIgnoredStore(true);
+  }
+}
 
 function persistIgnored(): void {
-  try {
-    saveIgnoredSettings?.();
-  } catch {
-    // Settings screen not mounted; memory still filters, union on next open.
-  }
+  storeQueue = storeQueue
+    .then(() => writeIgnoredStore(false))
+    .catch(() => undefined);
 }
 
 function ignoreAgent(agentId: string): void {
@@ -777,50 +792,6 @@ function IgnoredSettingsScreen({ theme, navigation }: PluginSurfaceProps) {
   useSyncExternalStore(subscribeIgnored, getIgnoredVersion);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
-  // Keep the saver pointed at the latest ready revision; clear on unmount.
-  useEffect(() => {
-    if (settings.status !== "ready") {
-      saveIgnoredSettings = null;
-      return () => {
-        saveIgnoredSettings = null;
-      };
-    }
-    const snap = settings;
-    saveIgnoredSettings = () => {
-      void snap.save({ ignoredIds: [...ignored] }, snap.revision);
-    };
-    return () => {
-      if (saveIgnoredSettings !== null) saveIgnoredSettings = null;
-    };
-  }, [settings]);
-
-  // Union stored + live sets once per revision, then save back only when the
-  // stored list differs (otherwise a post-save revision bump would loop).
-  useEffect(() => {
-    if (settings.status !== "ready") return;
-    if (syncedSettingsRevision === settings.revision) return;
-    syncedSettingsRevision = settings.revision;
-    const stored = settings.values.ignoredIds;
-    const union = [...new Set([...stored, ...ignored])];
-    let changed = false;
-    let waitingChanged = false;
-    for (const id of union) {
-      if (!ignored.has(id)) {
-        ignored.add(id);
-        if (waiting.delete(id)) waitingChanged = true;
-        changed = true;
-      }
-    }
-    if (changed) bumpIgnored();
-    if (waitingChanged) bumpWaiting();
-    if (changed || waitingChanged) requestSidebarRefresh?.();
-    const needsSave =
-      union.length !== stored.length || union.some((id, i) => stored[i] !== id);
-    if (needsSave) {
-      void settings.save({ ignoredIds: union }, settings.revision);
-    }
-  }, [settings]);
-
   if (settings.status === "loading") {
     return (
       <View style={{ padding: 16 }}>
@@ -907,6 +878,7 @@ function IgnoredSettingsScreen({ theme, navigation }: PluginSurfaceProps) {
 }
 
 export default function contribute(client: PluginClientContext) {
+  persistClient = client;
   let stopped = false;
   let removeSidebarItem: (() => void) | null = null;
   let unsubscribe: (() => void) | null = null;
@@ -1050,6 +1022,8 @@ export default function contribute(client: PluginClientContext) {
       if (result.status !== "ready") return;
       const values = result.values as unknown as { ignoredIds?: unknown };
       if (!Array.isArray(values.ignoredIds)) return;
+      storeRevision = result.revision;
+      storeArmed = true;
       let changed = false;
       let waitingChanged = false;
       for (const id of values.ignoredIds) {
@@ -1150,6 +1124,7 @@ export default function contribute(client: PluginClientContext) {
       // Already gone.
     }
     removeSettingsScreen = null;
-    saveIgnoredSettings = null;
+    persistClient = null;
+    storeArmed = false;
   };
 }
